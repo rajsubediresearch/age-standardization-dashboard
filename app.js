@@ -1,8 +1,20 @@
 /* ============================================================
-   Age Standardization Dashboard — app.js  v2.1
-   Teaching-focused rewrite: live formula substitution,
-   population color-coding, preset age schemes, hide/show rows,
-   split resets, one-level undo.
+   Age Standardization Dashboard — app.js  v2.2
+   Teaching-focused: live formula substitution, population
+   color-coding, preset age schemes, hide/show rows, undo.
+
+   v2.2 fixes
+   - Byar 95% CI upper limit now uses (O+1), as Byar's method requires
+   - Exact Poisson 95% CI for the SMR shown alongside Byar's
+   - Indirectly standardized rate = SMR × crude rate of the STANDARD
+     population (weighted by standard population sizes)
+   - Direct method: optional study population sizes give the true
+     crude rate and a Fay–Feuer (gamma) 95% CI for the standardized rate
+     (the old "crude (mean) rate" was an unweighted mean of rates)
+   - Rate unit selector (per 1,000 / 10,000 / 100,000) is used in
+     every calculation, not only in labels
+   - Observed events are kept when the tables re-render
+   - Interpretation says whether the 95% CI includes the null
    ============================================================ */
 
 'use strict';
@@ -10,11 +22,16 @@
 /* ── State ── */
 let method         = 'direct';
 let ageGroups      = [];
-let stdPop         = [];
-let studyPop       = [];
+let stdPop         = [];   // direct: {pop: standard N, rate: study rate} · indirect: {rate: standard rate, pop: standard N}
+let studyPop       = [];   // {pop: study N}  (direct: optional, indirect: required)
 let lastResult     = null;
-let studyRateLabel = 'Rate per 1,000';
-let prevState      = null;   // one-level undo snapshot
+let studyRateLabel = 'Rate';
+let rateBase       = 1000; // rates are per rateBase persons
+let observedEvents = 280;  // indirect method
+let prevState      = null; // one-level undo snapshot
+
+const RATE_BASES = [1000, 10000, 100000];
+const Z975 = 1.959963984540054;
 
 /* ── Age group presets ── */
 const PRESETS = {
@@ -41,11 +58,12 @@ const PRESETS = {
   },
 };
 
-/* ── Default data (WHO abridged) ── */
+/* ── Default data (WHO abridged, rates per 1,000) ── */
 const DEFAULTS = {
   direct: {
     stdPop:    [8000,10000,12000,11000,10000,8500,7000,5000,2500],
     studyRate: [2.1, 0.5,  1.2,  1.8,  4.1,  9.3, 22.0,48.5,95.0],
+    studyPop:  [1200,1800, 2200, 2000, 1900, 1600, 1300, 900, 400],
   },
   indirect: {
     stdRate:  [2.0, 0.4,  1.0,  1.5,  3.8,  8.5, 20.0,45.0,90.0],
@@ -57,6 +75,92 @@ const DEFAULTS = {
 
 /* ── Hidden rows set ── */
 let hiddenRows = new Set();
+
+const fmtBase = () => rateBase.toLocaleString('en-US');
+const perLabel = () => `per ${fmtBase()}`;
+
+/* ============================================================
+   Statistics helpers (no dependencies)
+   ============================================================ */
+function logGamma(x) {
+  // Lanczos approximation (g = 7, n = 9)
+  const c = [0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+    771.32342877765313, -176.61502916214059, 12.507343278686905,
+    -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+  if (x < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * x)) - logGamma(1 - x);
+  x -= 1;
+  let a = c[0];
+  const t = x + 7.5;
+  for (let i = 1; i < 9; i++) a += c[i] / (x + i);
+  return 0.5 * Math.log(2 * Math.PI) + (x + 0.5) * Math.log(t) - t + Math.log(a);
+}
+
+// Regularized lower incomplete gamma P(a, x)
+function gammaP(a, x) {
+  if (x <= 0) return 0;
+  if (x < a + 1) {
+    let sum = 1 / a, term = sum;
+    for (let n = 1; n < 1000; n++) {
+      term *= x / (a + n); sum += term;
+      if (Math.abs(term) < Math.abs(sum) * 1e-15) break;
+    }
+    return sum * Math.exp(-x + a * Math.log(x) - logGamma(a));
+  }
+  // continued fraction for Q(a, x)
+  let b = x + 1 - a, c = 1 / 1e-300, d = 1 / b, h = d;
+  for (let i = 1; i < 1000; i++) {
+    const an = -i * (i - a);
+    b += 2;
+    d = an * d + b; if (Math.abs(d) < 1e-300) d = 1e-300;
+    c = b + an / c; if (Math.abs(c) < 1e-300) c = 1e-300;
+    d = 1 / d;
+    const del = d * c; h *= del;
+    if (Math.abs(del - 1) < 1e-15) break;
+  }
+  return 1 - Math.exp(-x + a * Math.log(x) - logGamma(a)) * h;
+}
+
+// Quantile of a gamma distribution with the given shape and scale (bisection on P)
+function qgamma(p, shape, scale = 1) {
+  if (shape <= 0 || p <= 0) return 0;
+  let lo = 0, hi = Math.max(1, shape);
+  while (gammaP(shape, hi) < p) hi *= 2;
+  for (let i = 0; i < 200; i++) {
+    const mid = (lo + hi) / 2;
+    if (gammaP(shape, mid) < p) lo = mid; else hi = mid;
+    if (hi - lo < 1e-12 * Math.max(1, hi)) break;
+  }
+  return ((lo + hi) / 2) * scale;
+}
+
+// Byar's approximation to the exact Poisson 95% CI for O/E
+function byarCI(O, E) {
+  const lower = O > 0
+    ? (O * Math.pow(1 - 1 / (9 * O) - Z975 / (3 * Math.sqrt(O)), 3)) / E
+    : 0;
+  const O1 = O + 1;
+  const upper = (O1 * Math.pow(1 - 1 / (9 * O1) + Z975 / (3 * Math.sqrt(O1)), 3)) / E;
+  return [Math.max(0, lower), upper];
+}
+
+// Exact (Garwood) Poisson 95% CI for O/E
+function exactPoissonCI(O, E) {
+  const lower = O > 0 ? qgamma(0.025, O, 1) / E : 0;
+  const upper = qgamma(0.975, O + 1, 1) / E;
+  return [lower, upper];
+}
+
+// Fay & Feuer (1997) gamma 95% CI for a directly standardized rate.
+// events[i], persons[i] for the study population; weights[i] sum to 1. Returns per-person rates.
+function fayFeuerCI(events, persons, weights) {
+  const k = weights.map((w, i) => w / persons[i]);
+  const dsr = k.reduce((s, ki, i) => s + ki * events[i], 0);
+  const v = k.reduce((s, ki, i) => s + ki * ki * events[i], 0);
+  const wm = Math.max(...k);
+  const lower = dsr > 0 && v > 0 ? qgamma(0.025, (dsr * dsr) / v, v / dsr) : 0;
+  const upper = qgamma(0.975, ((dsr + wm) ** 2) / (v + wm * wm), (v + wm * wm) / (dsr + wm));
+  return [lower, upper];
+}
 
 /* ============================================================
    Init
@@ -101,17 +205,10 @@ function applyPreset(key) {
   ageGroups = [...groups];
   hiddenRows = new Set();
 
-  // Resize data arrays — preserve existing values where possible, pad with zeros
+  // Resize data arrays: keep existing values row by row, pad new rows with zeros
   const newLen = groups.length;
-  if (method === 'direct') {
-    stdPop = Array.from({ length: newLen }, (_, i) =>
-      i < oldLen ? stdPop[i] : { pop: 0, rate: 0 });
-  } else {
-    stdPop = Array.from({ length: newLen }, (_, i) =>
-      i < oldLen ? stdPop[i] : { rate: 0, pop: 0 });
-    studyPop = Array.from({ length: newLen }, (_, i) =>
-      i < oldLen ? studyPop[i] : { pop: 0 });
-  }
+  stdPop   = Array.from({ length: newLen }, (_, i) => i < oldLen && stdPop[i]   ? stdPop[i]   : { pop: 0, rate: 0 });
+  studyPop = Array.from({ length: newLen }, (_, i) => i < oldLen && studyPop[i] ? studyPop[i] : { pop: 0 });
   clearError();
   clearResults();
   render();
@@ -123,17 +220,15 @@ function applyPreset(key) {
 function loadDefaults() {
   ageGroups = [...PRESETS.who_abridged.groups];
   hiddenRows = new Set();
+  rateBase = 1000;
 
   if (method === 'direct') {
-    stdPop = DEFAULTS.direct.stdPop.map((n, i) => ({
-      pop: n, rate: DEFAULTS.direct.studyRate[i],
-    }));
-    studyPop = [];
+    stdPop = DEFAULTS.direct.stdPop.map((n, i) => ({ pop: n, rate: DEFAULTS.direct.studyRate[i] }));
+    studyPop = DEFAULTS.direct.studyPop.map(n => ({ pop: n }));
   } else {
-    stdPop = DEFAULTS.indirect.stdRate.map((r, i) => ({
-      rate: r, pop: DEFAULTS.indirect.stdPop[i],
-    }));
+    stdPop = DEFAULTS.indirect.stdRate.map((r, i) => ({ rate: r, pop: DEFAULTS.indirect.stdPop[i] }));
     studyPop = DEFAULTS.indirect.studyPop.map(n => ({ pop: n }));
+    observedEvents = DEFAULTS.indirect.studyObs;
   }
 
   const sel = document.getElementById('preset-select');
@@ -162,20 +257,15 @@ function saveUndo() {
     stdPop:    JSON.parse(JSON.stringify(stdPop)),
     studyPop:  JSON.parse(JSON.stringify(studyPop)),
     hiddenRows: new Set(hiddenRows),
-    studyRateLabel,
+    studyRateLabel, rateBase, observedEvents,
   };
   document.getElementById('undo-btn').disabled = false;
 }
 
 function undo() {
   if (!prevState) return;
-  method         = prevState.method;
-  ageGroups      = prevState.ageGroups;
-  stdPop         = prevState.stdPop;
-  studyPop       = prevState.studyPop;
-  hiddenRows     = prevState.hiddenRows;
-  studyRateLabel = prevState.studyRateLabel;
-  prevState      = null;
+  ({ method, ageGroups, stdPop, studyPop, hiddenRows, studyRateLabel, rateBase, observedEvents } = prevState);
+  prevState = null;
   document.getElementById('undo-btn').disabled = true;
   document.getElementById('btn-direct').classList.toggle('active', method === 'direct');
   document.getElementById('btn-indirect').classList.toggle('active', method === 'indirect');
@@ -190,12 +280,8 @@ function undo() {
 function addAgeGroup() {
   saveUndo();
   ageGroups.push('');
-  if (method === 'direct') {
-    stdPop.push({ pop: 0, rate: 0 });
-  } else {
-    stdPop.push({ rate: 0, pop: 0 });
-    studyPop.push({ pop: 0 });
-  }
+  stdPop.push({ pop: 0, rate: 0 });
+  studyPop.push({ pop: 0 });
   const sel = document.getElementById('preset-select');
   if (sel) sel.value = 'custom';
   render();
@@ -205,12 +291,10 @@ function removeAgeGroup(i) {
   saveUndo();
   ageGroups.splice(i, 1);
   stdPop.splice(i, 1);
-  hiddenRows.delete(i);
-  // re-index hiddenRows
+  studyPop.splice(i, 1);
   const newHidden = new Set();
   hiddenRows.forEach(r => { if (r > i) newHidden.add(r - 1); else if (r < i) newHidden.add(r); });
   hiddenRows = newHidden;
-  if (method === 'indirect') studyPop.splice(i, 1);
   render();
 }
 
@@ -218,6 +302,13 @@ function toggleHideRow(i) {
   saveUndo();
   if (hiddenRows.has(i)) hiddenRows.delete(i);
   else hiddenRows.add(i);
+  render();
+}
+
+function setRateBase(v) {
+  saveUndo();
+  rateBase = +v || 1000;
+  clearResults();
   render();
 }
 
@@ -274,45 +365,61 @@ function eyeOffIcon() {
   return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
 }
 
+// Measure name + unit selector, shared by both methods
+function rateControlsHTML() {
+  const safeLabel = escHtml(studyRateLabel || 'Rate');
+  const opts = RATE_BASES.map(b =>
+    `<option value="${b}"${b === rateBase ? ' selected' : ''}>per ${b.toLocaleString('en-US')}</option>`).join('');
+  return `
+    <div class="rate-label-row">
+      <label class="rate-label-text">Measure:</label>
+      <input type="text" id="rate-label-input" value="${safeLabel}"
+             oninput="studyRateLabel=this.value; document.querySelectorAll('.rate-col-name').forEach(e=>e.textContent=this.value||'Rate')"
+             placeholder="e.g. Mortality rate, Incidence rate"
+             class="rate-label-input" />
+      <select id="rate-base-select" class="rate-label-input rate-base-select" onchange="setRateBase(this.value)"
+              title="Rates are entered per this many persons; all calculations use it">${opts}</select>
+    </div>`;
+}
+
 function renderDirectTables() {
   document.getElementById('std-pop-section').style.display = 'block';
   document.getElementById('study-pop-section').style.display = 'none';
+  document.getElementById('std-pop-label').textContent = 'Age-group data';
   document.getElementById('method-desc').innerHTML =
     `<div class="method-plain">
       <strong>What this does:</strong> Direct standardization asks — <em>"If the study population had the same age structure as the standard population, what would its overall rate be?"</em>
       It applies the study population's age-specific rates to the standard population's age distribution to produce a single comparable rate.
+      Entering the study population's size in each age group (optional) also gives its true crude rate and a 95% confidence interval.
     </div>`;
 
   const el = document.getElementById('std-pop-table');
-  const safeLabel = escHtml(studyRateLabel || 'Rate per 1,000');
-  let html = `
-    <div class="rate-label-row">
-      <label class="rate-label-text">Rate label:</label>
-      <input type="text" id="rate-label-input" value="${safeLabel}"
-             oninput="studyRateLabel=this.value; document.getElementById('rate-col-header').textContent=this.value||'Rate per 1,000'"
-             placeholder="e.g. ASMR, CMR, Incidence rate"
-             class="rate-label-input" />
-    </div>
-    <div class="ag-header-row table-header-direct" style="grid-template-columns:80px 1fr 1fr">
+  const safeLabel = escHtml(studyRateLabel || 'Rate');
+  let html = rateControlsHTML() + `
+    <div class="ag-header-row table-header-direct" style="grid-template-columns:70px 1fr 1fr 1fr">
       <span>Age group</span>
-      <span class="col-std">Std pop (N)<span class="pop-badge pop-badge-std">standard</span></span>
-      <span class="col-study"><span id="rate-col-header">${safeLabel}</span><span class="pop-badge pop-badge-study">study pop</span></span>
+      <span class="col-std">Pop (N)<span class="pop-badge pop-badge-std">standard</span></span>
+      <span class="col-study"><span class="rate-col-name">${safeLabel}</span> ${perLabel()}<span class="pop-badge pop-badge-study">study pop</span></span>
+      <span class="col-study">Pop (N), optional<span class="pop-badge pop-badge-study">study pop</span></span>
     </div>`;
   ageGroups.forEach((ag, i) => {
     if (hiddenRows.has(i)) return;
     html += `
-      <div class="ag-row" style="grid-template-columns:80px 1fr 1fr">
+      <div class="ag-row" style="grid-template-columns:70px 1fr 1fr 1fr">
         <input class="readonly" type="text" value="${escHtml(ag)}" readonly />
         <input type="number" min="0" value="${stdPop[i]?.pop ?? 0}"
                onchange="stdPop[${i}].pop=+this.value" class="input-std"/>
         <input type="number" min="0" step="0.01" value="${stdPop[i]?.rate ?? 0}"
                onchange="stdPop[${i}].rate=+this.value" class="input-study"/>
+        <input type="number" min="0" value="${studyPop[i]?.pop || ''}" placeholder="—"
+               onchange="studyPop[${i}]={pop:+this.value}" class="input-study"/>
       </div>`;
   });
   el.innerHTML = html;
 }
 
 function renderIndirectTables() {
+  document.getElementById('std-pop-section').style.display = 'block';
   document.getElementById('study-pop-section').style.display = 'none';
   document.getElementById('std-pop-label').textContent = 'Age-group data';
   document.getElementById('method-desc').innerHTML =
@@ -322,18 +429,11 @@ function renderIndirectTables() {
     </div>`;
 
   const el = document.getElementById('std-pop-table');
-  const safeLabelInd = escHtml(studyRateLabel || 'Rate per 1,000');
-  let html = `
-    <div class="rate-label-row">
-      <label class="rate-label-text">Rate label:</label>
-      <input type="text" id="rate-label-input-ind" value="${safeLabelInd}"
-             oninput="studyRateLabel=this.value; document.getElementById('rate-col-header-ind').textContent=this.value||'Rate per 1,000'"
-             placeholder="e.g. ASMR, CMR, Incidence rate"
-             class="rate-label-input" />
-    </div>
+  const safeLabel = escHtml(studyRateLabel || 'Rate');
+  let html = rateControlsHTML() + `
     <div class="ag-header-row" style="grid-template-columns:70px 1fr 1fr 1fr">
       <span>Age group</span>
-      <span class="col-std"><span id="rate-col-header-ind">${safeLabelInd}</span><span class="pop-badge pop-badge-std">standard</span></span>
+      <span class="col-std"><span class="rate-col-name">${safeLabel}</span> ${perLabel()}<span class="pop-badge pop-badge-std">standard</span></span>
       <span class="col-std">Pop (N)<span class="pop-badge pop-badge-std">standard</span></span>
       <span class="col-study">Pop (N)<span class="pop-badge pop-badge-study">study pop</span></span>
     </div>`;
@@ -347,14 +447,15 @@ function renderIndirectTables() {
         <input type="number" min="0" value="${stdPop[i]?.pop ?? 0}"
                onchange="stdPop[${i}].pop=+this.value" class="input-std"/>
         <input type="number" min="0" value="${studyPop[i]?.pop ?? 0}"
-               onchange="studyPop[${i}].pop=+this.value" class="input-study"/>
+               onchange="studyPop[${i}]={pop:+this.value}" class="input-study"/>
       </div>`;
   });
   html += `
     <div class="obs-block">
       <div class="section-label">Observed events in study population (total)</div>
       <input type="number" id="indirect-obs-val" class="obs-input"
-             min="0" value="${DEFAULTS.indirect.studyObs}" />
+             min="0" step="1" value="${observedEvents}"
+             oninput="observedEvents=+this.value" />
     </div>`;
   el.innerHTML = html;
 }
@@ -372,108 +473,141 @@ function compute() {
   else                      computeIndirect();
 }
 
+const f2 = x => (x == null || !isFinite(x)) ? '—' : x.toFixed(2);
+const f3 = x => (x == null || !isFinite(x)) ? '—' : x.toFixed(3);
+
 /* ── Direct ── */
 function computeDirect() {
   const activeIndices = ageGroups.map((_, i) => i).filter(i => !hiddenRows.has(i));
   const activeRows = activeIndices.map(i => ({
-    ag:   ageGroups[i],
-    pop:  +stdPop[i]?.pop  || 0,
-    rate: +stdPop[i]?.rate || 0,
+    ag:      ageGroups[i],
+    pop:     +stdPop[i]?.pop  || 0,     // standard N
+    rate:    +stdPop[i]?.rate || 0,     // study rate per rateBase
+    studyN:  +studyPop[i]?.pop || 0,    // study N (optional)
   }));
-  const n = activeRows.length;
 
   const stdTotalPop = activeRows.reduce((s, r) => s + r.pop, 0);
   if (stdTotalPop <= 0)
     return showError('Standard population totals to zero. Please check your entries.');
 
-  let rows = [], weightedRateSum = 0, totalExpected = 0;
-  activeRows.forEach(r => {
+  const rows = activeRows.map(r => {
     const weight   = r.pop / stdTotalPop;
-    const expected = (r.rate / 1000) * r.pop;
-    weightedRateSum += weight * r.rate;
-    totalExpected   += expected;
-    rows.push({ ...r, weight, expected });
+    const expected = (r.rate / rateBase) * r.pop;           // events expected in the standard pop
+    const events   = r.studyN > 0 ? (r.rate / rateBase) * r.studyN : null;  // implied study events
+    return { ...r, weight, expected, events };
   });
 
-  const crudeRate = activeRows.reduce((s, r) => s + r.rate, 0) / n;
-  const stdRate   = weightedRateSum;
-  const rateColName = studyRateLabel || 'Rate per 1,000';
+  const stdRate       = rows.reduce((s, r) => s + r.weight * r.rate, 0);   // per rateBase
+  const totalExpected = rows.reduce((s, r) => s + r.expected, 0);
 
-  // Build live formula substitution
-  const formulaSteps = buildDirectFormula(rows, stdTotalPop, stdRate, rateColName);
+  // Crude rate and CI need the study population in every visible age group
+  const haveStudy = rows.every(r => r.studyN > 0);
+  const someStudy = rows.some(r => r.studyN > 0);
+  if (someStudy && !haveStudy)
+    return showError('Enter the study population size for every visible age group, or leave the whole column blank.');
+
+  let crudeRate = null, ciLow = null, ciHigh = null, studyTotal = null, studyEvents = null;
+  if (haveStudy) {
+    studyTotal  = rows.reduce((s, r) => s + r.studyN, 0);
+    studyEvents = rows.reduce((s, r) => s + r.events, 0);
+    crudeRate   = (studyEvents / studyTotal) * rateBase;
+    const [lo, hi] = fayFeuerCI(rows.map(r => r.events), rows.map(r => r.studyN), rows.map(r => r.weight));
+    ciLow = lo * rateBase; ciHigh = hi * rateBase;
+  }
+
+  const rateColName = studyRateLabel || 'Rate';
+  const formulaSteps = buildDirectFormula(rows, stdTotalPop, stdRate, rateColName,
+    { haveStudy, crudeRate, studyTotal, studyEvents, ciLow, ciHigh });
 
   const tableHead = `<tr>
     <th>Age group</th>
-    <th class="th-std">Std pop (N)<span class="th-badge th-badge-std">standard</span></th>
-    <th class="th-study">${escHtml(rateColName)}<span class="th-badge th-badge-study">study pop</span></th>
+    <th class="th-std">Pop (N)<span class="th-badge th-badge-std">standard</span></th>
     <th class="th-std">Weight (wᵢ)<span class="th-badge th-badge-std">standard</span></th>
-    <th>Expected events</th>
+    <th class="th-study">${escHtml(rateColName)} ${perLabel()}<span class="th-badge th-badge-study">study pop</span></th>
+    ${haveStudy ? `<th class="th-study">Pop (N)<span class="th-badge th-badge-study">study pop</span></th>
+    <th class="th-study">Events<span class="th-badge th-badge-study">study pop</span></th>` : ''}
+    <th>Expected events<span class="th-badge">in standard pop</span></th>
   </tr>`;
 
   const tableBody = rows.map(r => `
     <tr>
       <td>${escHtml(r.ag)}</td>
       <td class="num td-std">${r.pop.toLocaleString()}</td>
-      <td class="num td-study">${r.rate.toFixed(2)}</td>
       <td class="num td-std">${(r.weight * 100).toFixed(1)}%</td>
+      <td class="num td-study">${r.rate.toFixed(2)}</td>
+      ${haveStudy ? `<td class="num td-study">${r.studyN.toLocaleString()}</td>
+      <td class="num td-study">${r.events.toFixed(1)}</td>` : ''}
       <td class="num">${r.expected.toFixed(1)}</td>
     </tr>`).join('');
 
-  const interpretation =
-    `The directly age-standardized rate is <strong>${stdRate.toFixed(2)} per 1,000</strong> ` +
-    `(standard population N = ${stdTotalPop.toLocaleString()}). ` +
-    `The unweighted mean crude rate across age groups was ${crudeRate.toFixed(2)} per 1,000. ` +
-    `Total expected events in the standard population: ${totalExpected.toFixed(1)}. ` +
-    `<br><br>To compare two populations, compute a standardized rate for each using the <em>same</em> standard population — the difference is then free of age confounding.`;
+  let interpretation =
+    `The directly age-standardized rate is <strong>${f2(stdRate)} ${perLabel()}</strong>` +
+    (haveStudy ? ` (95% CI ${f2(ciLow)} – ${f2(ciHigh)}, Fay–Feuer gamma method)` : '') +
+    `, using a standard population of N = ${stdTotalPop.toLocaleString()}. `;
+  if (haveStudy) {
+    const diff = stdRate - crudeRate;
+    interpretation +=
+      `The study population's crude rate is <strong>${f2(crudeRate)} ${perLabel()}</strong>. ` +
+      (Math.abs(diff) < 0.005
+        ? `The two are the same, so the study population's age structure matches the standard's.`
+        : `The standardized rate is ${diff > 0 ? 'higher' : 'lower'} than the crude rate because the standard population has a ` +
+          `${diff > 0 ? 'larger' : 'smaller'} share of people in the age groups with high rates than the study population does.`);
+  } else {
+    interpretation += `Enter the study population's size in each age group to also get its crude rate and a 95% CI.`;
+  }
+  interpretation +=
+    `<br><br>To compare two populations, standardize each to the <em>same</em> standard population — the difference is then free of confounding by age.`;
+
+  const metrics = [
+    { label: 'Standardized rate', value: f2(stdRate), unit: perLabel(), color: 'neutral' },
+  ];
+  if (haveStudy) {
+    metrics.push({ label: '95% CI (Fay–Feuer)', value: `${f2(ciLow)} – ${f2(ciHigh)}`, unit: perLabel(), color: 'neutral' });
+    metrics.push({ label: 'Crude rate', value: f2(crudeRate), unit: `${perLabel()} · study pop`, color: 'study' });
+  }
+  metrics.push({ label: 'Standard pop (N)', value: stdTotalPop.toLocaleString(), unit: 'total · standard', color: 'std' });
 
   presentResults({
     title: 'Direct standardization results',
-    metrics: [
-      { label: 'Standardized rate',     value: stdRate.toFixed(2),           unit: 'per 1,000',  color: 'neutral' },
-      { label: 'Crude (mean) rate',     value: crudeRate.toFixed(2),         unit: 'per 1,000 · study pop', color: 'study' },
-      { label: 'Standard pop (N)',      value: stdTotalPop.toLocaleString(), unit: 'total · standard',      color: 'std'   },
-      { label: 'Total expected events', value: totalExpected.toFixed(1),     unit: 'events',     color: 'neutral' },
-    ],
-    tableHead, tableBody, formulaSteps, rateColName,
+    metrics, tableHead, tableBody, formulaSteps, rateColName,
     interpretation, method: 'direct',
-    rows, stdRate, stdTotalPop, totalExpected, crudeRate,
+    rows, stdRate, stdTotalPop, totalExpected, crudeRate, ciLow, ciHigh, haveStudy, rateBase,
   });
 }
 
 /* ── Indirect ── */
 function computeIndirect() {
-  const obs = +(document.getElementById('indirect-obs-val')?.value || 0);
-  if (obs <= 0) return showError('Observed events must be greater than 0.');
+  const obs = +observedEvents;
+  if (!(obs >= 0) || !Number.isFinite(obs)) return showError('Observed events must be 0 or more.');
 
   const activeIndices = ageGroups.map((_, i) => i).filter(i => !hiddenRows.has(i));
-  let expected = 0, rows = [];
-
-  activeIndices.forEach(i => {
+  const rows = activeIndices.map(i => {
     const stdRate = +stdPop[i]?.rate || 0;
     const stdPopN = +stdPop[i]?.pop  || 0;
     const studyN  = +studyPop[i]?.pop || 0;
-    const exp     = (stdRate / 1000) * studyN;
-    expected += exp;
-    rows.push({ ag: ageGroups[i], stdRate, stdPopN, studyN, exp });
+    return { ag: ageGroups[i], stdRate, stdPopN, studyN, exp: (stdRate / rateBase) * studyN };
   });
-
+  const expected = rows.reduce((s, r) => s + r.exp, 0);
   if (expected <= 0)
     return showError('Expected events total to zero. Check standard rates and study population sizes.');
 
-  const smr             = obs / expected;
-  const n               = rows.length;
-  const stdCrudeRate    = rows.reduce((s, r) => s + r.stdRate, 0) / n;
-  const indirectStdRate = smr * stdCrudeRate;
+  const smr = obs / expected;
+  const [ciLow, ciHigh] = byarCI(obs, expected);
+  const [exLow, exHigh] = exactPoissonCI(obs, expected);
 
-  /* Byar's 95% CI */
-  const ciLow  = smr * Math.pow(1 - 1/(9*obs)       - 1.96/(3*Math.sqrt(obs)),     3);
-  const ciHigh = smr * Math.pow(1 - 1/(9*(obs+1))   + 1.96/(3*Math.sqrt(obs+1)),   3);
+  // Crude rate of the standard population, weighted by the standard population sizes
+  const stdN = rows.reduce((s, r) => s + r.stdPopN, 0);
+  const stdCrudeRate = stdN > 0 ? rows.reduce((s, r) => s + r.stdRate * r.stdPopN, 0) / stdN : null;
+  const indirectStdRate = stdCrudeRate != null ? smr * stdCrudeRate : null;
 
-  const formulaSteps = buildIndirectFormula(rows, obs, expected, smr, stdCrudeRate, indirectStdRate, ciLow, ciHigh);
+  const formulaSteps = buildIndirectFormula(rows, obs, expected, smr, stdCrudeRate, indirectStdRate,
+    ciLow, ciHigh, exLow, exHigh, stdN);
 
+  const rateColName = studyRateLabel || 'Rate';
   const tableHead = `<tr>
     <th>Age group</th>
-    <th class="th-std">${escHtml(studyRateLabel||'Rate per 1,000')}<span class="th-badge th-badge-std">standard</span></th>
+    <th class="th-std">${escHtml(rateColName)} ${perLabel()}<span class="th-badge th-badge-std">standard</span></th>
+    <th class="th-std">Pop (N)<span class="th-badge th-badge-std">standard</span></th>
     <th class="th-study">Pop (N)<span class="th-badge th-badge-study">study pop</span></th>
     <th>Expected events</th>
   </tr>`;
@@ -482,81 +616,102 @@ function computeIndirect() {
     <tr>
       <td>${escHtml(r.ag)}</td>
       <td class="num td-std">${r.stdRate.toFixed(2)}</td>
+      <td class="num td-std">${r.stdPopN.toLocaleString()}</td>
       <td class="num td-study">${r.studyN.toLocaleString()}</td>
       <td class="num">${r.exp.toFixed(2)}</td>
     </tr>`).join('');
 
-  const dir = smr > 1 ? 'higher' : smr < 1 ? 'lower' : 'the same as';
+  const includesNull = ciLow <= 1 && ciHigh >= 1;
   const pct = Math.abs((smr - 1) * 100).toFixed(1);
-  const interpretation = smr === 1
-    ? `SMR = <strong>1.000</strong> — the study population experienced exactly as many events as expected under the standard rates.`
-    : `SMR = <strong>${smr.toFixed(3)}</strong>: the study population experienced <strong>${pct}% ${dir}</strong> events than expected if it had the same age-specific rates as the standard population. ` +
-      `(Observed = ${obs}, Expected = ${expected.toFixed(1)}.) ` +
-      `Approximate 95% CI (Byar's method): ${Math.max(0,ciLow).toFixed(3)} – ${ciHigh.toFixed(3)}.` +
-      `<br><br>An SMR > 1 suggests excess risk in the study population; SMR < 1 suggests a protective or healthy-worker effect.`;
+  const dir = smr > 1 ? 'more' : 'fewer';
+  let interpretation = (smr === 1)
+    ? `SMR = <strong>1.000</strong>: the study population had exactly as many events as expected under the standard rates. `
+    : `SMR = <strong>${f3(smr)}</strong>: the study population had <strong>${pct}% ${dir}</strong> events than expected if it had experienced the standard population's age-specific rates ` +
+      `(observed = ${obs}, expected = ${expected.toFixed(1)}). `;
+  interpretation +=
+    `95% CI (Byar's approximation): ${f3(ciLow)} – ${f3(ciHigh)}; exact Poisson: ${f3(exLow)} – ${f3(exHigh)}. ` +
+    (includesNull
+      ? `The interval <strong>includes 1</strong>, so the data are compatible with no difference from the standard population.`
+      : `The interval <strong>excludes 1</strong>, so the difference from the standard population is unlikely to be due to chance alone.`) +
+    `<br><br>An SMR above 1 suggests excess risk in the study population; below 1, lower risk (in occupational cohorts, often the healthy-worker effect). ` +
+    `SMRs from different study populations use different age weights, so compare them with care.`;
+
+  const metrics = [
+    { label: 'SMR', value: f3(smr), unit: 'Obs ÷ Exp', color: smr > 1 && !includesNull ? 'warn' : 'neutral' },
+    { label: '95% CI (Byar)', value: `${f3(ciLow)} – ${f3(ciHigh)}`, unit: includesNull ? 'includes 1' : 'excludes 1', color: 'neutral' },
+    { label: 'Observed / expected', value: `${obs} / ${expected.toFixed(1)}`, unit: 'events · study pop', color: 'study' },
+    { label: 'Indirect std. rate', value: f2(indirectStdRate), unit: stdCrudeRate != null ? perLabel() : 'needs standard pop N', color: 'std' },
+  ];
 
   presentResults({
     title: 'Indirect standardization results (SMR)',
-    metrics: [
-      { label: 'SMR',                  value: smr.toFixed(3),             unit: 'Obs ÷ Exp',       color: smr > 1 ? 'warn' : 'neutral' },
-      { label: 'Observed events',      value: obs.toLocaleString(),       unit: 'study pop · total', color: 'study' },
-      { label: 'Expected events',      value: expected.toFixed(1),        unit: 'standard · total',  color: 'std'   },
-      { label: 'Indirect std. rate',   value: indirectStdRate.toFixed(2), unit: 'per 1,000',         color: 'neutral' },
-    ],
-    tableHead, tableBody, formulaSteps, rateColName: studyRateLabel || 'Rate per 1,000',
+    metrics, tableHead, tableBody, formulaSteps, rateColName,
     interpretation, method: 'indirect',
-    rows, smr, obs, expected, indirectStdRate, ciLow, ciHigh,
+    rows, smr, obs, expected, indirectStdRate, stdCrudeRate, ciLow, ciHigh, exLow, exHigh, includesNull, rateBase,
   });
 }
 
 /* ============================================================
    Live formula builders
    ============================================================ */
-function buildDirectFormula(rows, stdTotalPop, stdRate, rateLabel) {
-  // Step 1: weights
+function buildDirectFormula(rows, stdTotalPop, stdRate, rateLabel, extra) {
   const wTerms = rows.slice(0, 3).map(r =>
     `  w(${escHtml(r.ag)}) = ${r.pop.toLocaleString()} ÷ ${stdTotalPop.toLocaleString()} = <strong>${(r.weight*100).toFixed(1)}%</strong>`
   ).join('\n');
-  const wEllipsis = rows.length > 3 ? `\n  … (${rows.length} groups total)` : '';
+  const ellipsis = rows.length > 3 ? `\n  … (${rows.length} groups total)` : '';
 
-  // Step 2: weighted rates
   const wrTerms = rows.slice(0, 3).map(r =>
     `  ${(r.weight*100).toFixed(1)}% × ${r.rate.toFixed(2)} = <strong>${(r.weight*r.rate).toFixed(3)}</strong>`
   ).join('\n');
 
-  return [
+  const steps = [
     {
       step: 1,
       title: 'Compute weights (wᵢ) from the standard population',
       formula: 'wᵢ = (standard pop in group i) ÷ (total standard pop)',
-      substitution: wTerms + wEllipsis,
+      substitution: wTerms + ellipsis,
     },
     {
       step: 2,
       title: 'Multiply each weight by the study population\'s age-specific rate (rᵢ)',
-      formula: `wᵢ × rᵢ  where rᵢ = ${escHtml(rateLabel)} in the study population`,
-      substitution: wrTerms + wEllipsis,
+      formula: `wᵢ × rᵢ  where rᵢ = ${escHtml(rateLabel)} ${perLabel()} in the study population`,
+      substitution: wrTerms + ellipsis,
     },
     {
       step: 3,
-      title: 'Sum all weighted rates → Age-Standardized Rate',
-      formula: 'ASMR = Σ (wᵢ × rᵢ)',
-      substitution: `  = <strong>${stdRate.toFixed(2)} per 1,000</strong>`,
+      title: 'Sum all weighted rates → age-standardized rate (ASR)',
+      formula: 'ASR = Σ (wᵢ × rᵢ)',
+      substitution: `  = <strong>${f2(stdRate)} ${perLabel()}</strong>`,
     },
   ];
+  if (extra.haveStudy) {
+    steps.push({
+      step: 4,
+      title: 'Crude rate of the study population (for comparison)',
+      formula: `Crude rate = (Σ events) ÷ (Σ study pop) × ${fmtBase()},  events in group i = rᵢ ÷ ${fmtBase()} × nᵢ`,
+      substitution: `  = ${extra.studyEvents.toFixed(1)} ÷ ${extra.studyTotal.toLocaleString()} × ${fmtBase()} = <strong>${f2(extra.crudeRate)} ${perLabel()}</strong>`,
+    });
+    steps.push({
+      step: 5,
+      title: '95% confidence interval for the ASR (Fay & Feuer gamma method)',
+      formula: 'Treats the ASR as a weighted sum of Poisson counts: var = Σ (wᵢ / nᵢ)² × dᵢ, then gamma quantiles',
+      substitution: `  Lower: <strong>${f2(extra.ciLow)}</strong> · Upper: <strong>${f2(extra.ciHigh)}</strong>  ${perLabel()}`,
+    });
+  }
+  return steps;
 }
 
-function buildIndirectFormula(rows, obs, expected, smr, stdCrudeRate, indirectStdRate, ciLow, ciHigh) {
+function buildIndirectFormula(rows, obs, expected, smr, stdCrudeRate, indirectStdRate, ciLow, ciHigh, exLow, exHigh, stdN) {
   const expTerms = rows.slice(0, 3).map(r =>
-    `  (${r.stdRate.toFixed(2)} ÷ 1,000) × ${r.studyN.toLocaleString()} = <strong>${r.exp.toFixed(2)}</strong>`
+    `  (${r.stdRate.toFixed(2)} ÷ ${fmtBase()}) × ${r.studyN.toLocaleString()} = <strong>${r.exp.toFixed(2)}</strong>`
   ).join('\n');
   const ellipsis = rows.length > 3 ? `\n  … (${rows.length} groups total)` : '';
 
-  return [
+  const steps = [
     {
       step: 1,
       title: 'Compute expected events per age group',
-      formula: 'Expected events (group i) = (standard rate ÷ 1,000) × study pop (N)',
+      formula: `Expected events (group i) = (standard rate ÷ ${fmtBase()}) × study pop (N)`,
       substitution: expTerms + ellipsis,
     },
     {
@@ -569,20 +724,26 @@ function buildIndirectFormula(rows, obs, expected, smr, stdCrudeRate, indirectSt
       step: 3,
       title: 'Compute SMR',
       formula: 'SMR = Observed ÷ Expected',
-      substitution: `  = ${obs} ÷ ${expected.toFixed(2)} = <strong>${smr.toFixed(3)}</strong>`,
+      substitution: `  = ${obs} ÷ ${expected.toFixed(2)} = <strong>${f3(smr)}</strong>`,
     },
     {
       step: 4,
-      title: 'Byar\'s 95% confidence interval for SMR',
-      formula: 'CI: SMR × (1 − 1/(9O) ∓ 1.96/3√O)³  where O = observed events',
-      substitution: `  Lower: <strong>${Math.max(0,ciLow).toFixed(3)}</strong> · Upper: <strong>${ciHigh.toFixed(3)}</strong>`,
+      title: '95% confidence interval for the SMR',
+      formula: 'Byar: lower = O(1 − 1/(9O) − 1.96/(3√O))³ ÷ E,  upper = (O+1)(1 − 1/(9(O+1)) + 1.96/(3√(O+1)))³ ÷ E',
+      substitution: `  Byar:  <strong>${f3(ciLow)} – ${f3(ciHigh)}</strong>\n  Exact Poisson (for comparison):  ${f3(exLow)} – ${f3(exHigh)}`,
     },
   ];
+  steps.push({
+    step: 5,
+    title: 'Indirectly standardized rate',
+    formula: 'Indirect std. rate = SMR × crude rate of the standard population,  crude rate = Σ(rateᵢ × Nᵢ) ÷ Σ Nᵢ',
+    substitution: stdCrudeRate != null
+      ? `  Standard crude rate = ${f2(stdCrudeRate)} ${perLabel()} (standard N = ${stdN.toLocaleString()})\n  = ${f3(smr)} × ${f2(stdCrudeRate)} = <strong>${f2(indirectStdRate)} ${perLabel()}</strong>`
+      : `  Enter the standard population sizes to compute this.`,
+  });
+  return steps;
 }
 
-/* ============================================================
-   Render results panel
-   ============================================================ */
 function presentResults(data) {
   lastResult = data;
   clearResults();
@@ -608,7 +769,7 @@ function presentResults(data) {
       <pre class="formula-sub">${s.substitution}</pre>
     </div>`).join('');
 
-  const smrClass = (data.method === 'indirect' && data.smr && data.smr > 1) ? ' warn' : '';
+  const smrClass = (data.method === 'indirect' && data.smr > 1 && !data.includesNull) ? ' warn' : '';
 
   el.innerHTML = `
     <div class="result-section">
@@ -639,7 +800,7 @@ function presentResults(data) {
 }
 
 /* ============================================================
-   Downloads  (unchanged logic, updated column names)
+   Downloads
    ============================================================ */
 function buildTXTReport() {
   if (!lastResult) return '';
@@ -666,17 +827,19 @@ function buildTXTReport() {
   });
   lines.push('AGE-GROUP TABLE');
   lines.push(sep2);
+  const per = `per ${(d.rateBase || 1000).toLocaleString('en-US')}`;
   if (d.method === 'direct') {
-    const rc = d.rateColName || 'Rate per 1,000';
-    lines.push(`Age group    | Std pop (N) [standard] | ${rc} [study pop] | Weight   | Expected`);
+    const rc = `${d.rateColName || 'Rate'} ${per}`;
+    lines.push(`Age group    | Std pop (N) | Weight  | ${rc} [study]` + (d.haveStudy ? ' | Study pop (N) | Events' : '') + ' | Expected (std pop)');
     d.rows.forEach(r => lines.push(
-      `${pad(r.ag,12)} | ${pad(r.pop,23)} | ${pad(r.rate.toFixed(2),18)} | ${pad((r.weight*100).toFixed(1)+'%',8)} | ${r.expected.toFixed(1)}`
+      `${pad(r.ag,12)} | ${pad(r.pop,11)} | ${pad((r.weight*100).toFixed(1)+'%',7)} | ${pad(r.rate.toFixed(2), rc.length + 8)}` +
+      (d.haveStudy ? ` | ${pad(r.studyN,13)} | ${pad(r.events.toFixed(1),6)}` : '') + ` | ${r.expected.toFixed(1)}`
     ));
   } else {
-    const rc = d.rateColName || 'Rate per 1,000';
-    lines.push(`Age group    | ${rc} [standard] | Study pop (N) [study pop] | Expected`);
+    const rc = `${d.rateColName || 'Rate'} ${per}`;
+    lines.push(`Age group    | ${rc} [standard] | Std pop (N) | Study pop (N) | Expected`);
     d.rows.forEach(r => lines.push(
-      `${pad(r.ag,12)} | ${pad(r.stdRate.toFixed(2),16)} | ${pad(r.studyN,25)} | ${r.exp.toFixed(2)}`
+      `${pad(r.ag,12)} | ${pad(r.stdRate.toFixed(2), rc.length + 11)} | ${pad(r.stdPopN,11)} | ${pad(r.studyN,13)} | ${r.exp.toFixed(2)}`
     ));
   }
   lines.push('');
@@ -698,27 +861,38 @@ function downloadTXT() {
 function downloadCSV() {
   if (!lastResult) return;
   const d = lastResult;
+  const per = `per ${(d.rateBase || 1000).toLocaleString('en-US')}`;
+  const rc = `${d.rateColName || 'Rate'} (${per})`;
+  const f = (x, k = 3) => (x == null || !isFinite(x)) ? '' : x.toFixed(k);
   let rows = [];
   if (d.method === 'direct') {
-    const rc = d.rateColName || 'Rate per 1,000';
-    rows.push(['Age group','Std pop (N) [standard]', rc+' [study pop]','Weight (%)','Expected events']);
-    d.rows.forEach(r => rows.push([r.ag, r.pop, r.rate.toFixed(2), (r.weight*100).toFixed(1), r.expected.toFixed(1)]));
+    rows.push(['Age group', 'Std pop (N) [standard]', 'Weight (%) [standard]', rc + ' [study pop]']
+      .concat(d.haveStudy ? ['Study pop (N) [study pop]', 'Events [study pop]'] : [])
+      .concat(['Expected events [standard pop]']));
+    d.rows.forEach(r => rows.push([r.ag, r.pop, (r.weight*100).toFixed(2), r.rate]
+      .concat(d.haveStudy ? [r.studyN, r.events.toFixed(2)] : [])
+      .concat([r.expected.toFixed(2)])));
     rows.push([]);
-    rows.push(['Standardized rate (per 1,000)', d.metrics[0].value]);
-    rows.push(['Crude mean rate (per 1,000)',   d.metrics[1].value]);
-    rows.push(['Standard population (N)',       d.metrics[2].value]);
-    rows.push(['Total expected events',         d.metrics[3].value]);
+    rows.push([`Age-standardized rate (${per})`, f(d.stdRate)]);
+    if (d.haveStudy) {
+      rows.push([`95% CI lower, Fay-Feuer (${per})`, f(d.ciLow)]);
+      rows.push([`95% CI upper, Fay-Feuer (${per})`, f(d.ciHigh)]);
+      rows.push([`Crude rate, study pop (${per})`, f(d.crudeRate)]);
+    }
+    rows.push(['Standard population (N)', d.stdTotalPop]);
   } else {
-    const rc = d.rateColName || 'Rate per 1,000';
-    rows.push(['Age group', rc+' [standard]', 'Pop N [study pop]','Expected events']);
-    d.rows.forEach(r => rows.push([r.ag, r.stdRate.toFixed(2), r.studyN, r.exp.toFixed(2)]));
+    rows.push(['Age group', rc + ' [standard]', 'Std pop (N) [standard]', 'Pop N [study pop]', 'Expected events']);
+    d.rows.forEach(r => rows.push([r.ag, r.stdRate, r.stdPopN, r.studyN, r.exp.toFixed(3)]));
     rows.push([]);
-    rows.push(['SMR',                           d.metrics[0].value]);
-    rows.push(['Observed events',               d.metrics[1].value]);
-    rows.push(['Expected events',               d.metrics[2].value]);
-    rows.push(['Indirect std. rate (per 1,000)',d.metrics[3].value]);
-    rows.push(['95% CI lower (Byar)',           d.ciLow  != null ? Math.max(0,d.ciLow).toFixed(3)  : '']);
-    rows.push(['95% CI upper (Byar)',           d.ciHigh != null ? d.ciHigh.toFixed(3)              : '']);
+    rows.push(['Observed events', d.obs]);
+    rows.push(['Expected events', f(d.expected)]);
+    rows.push(['SMR', f(d.smr, 4)]);
+    rows.push(['95% CI lower (Byar)', f(d.ciLow, 4)]);
+    rows.push(['95% CI upper (Byar)', f(d.ciHigh, 4)]);
+    rows.push(['95% CI lower (exact Poisson)', f(d.exLow, 4)]);
+    rows.push(['95% CI upper (exact Poisson)', f(d.exHigh, 4)]);
+    rows.push([`Standard population crude rate (${per})`, f(d.stdCrudeRate)]);
+    rows.push([`Indirectly standardized rate (${per})`, f(d.indirectStdRate)]);
   }
   const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
   triggerDownload('data:text/csv;charset=utf-8,' + encodeURIComponent(csv),
@@ -769,7 +943,7 @@ ${stepsHTML}
 <h2>Age-group table</h2>
 <table><thead>${d.tableHead}</thead><tbody>${d.tableBody}</tbody></table>
 <h2>Interpretation</h2>
-<div class="interp${(d.method==='indirect'&&d.smr>1)?' warn':''}">${d.interpretation}</div>
+<div class="interp${(d.method==='indirect'&&d.smr>1&&!d.includesNull)?' warn':''}">${d.interpretation}</div>
 <footer>Generated by Age Standardization Dashboard — open source, educational use only.<br>
 https://rajsubediresearch.github.io/age-standardization-dashboard</footer>
 </body></html>`;

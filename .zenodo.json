@@ -1,0 +1,14 @@
+{
+  "title": "Age Standardization Dashboard: direct and indirect age standardization for teaching",
+  "upload_type": "software",
+  "description": "Browser-based tool for direct and indirect age standardization. Shows every computation step with the user's data substituted in, and reports the age-standardized rate with a Fay–Feuer 95% CI, the crude rate, the SMR with Byar's and exact Poisson 95% CIs, and the indirectly standardized rate. Runs entirely in the browser.",
+  "creators": [
+    {
+      "name": "Subedi, Raj Kumar",
+      "affiliation": "Georgia State University",
+      "orcid": "0000-0002-9173-4063"
+    }
+  ],
+  "license": "MIT",
+  "keywords": ["age standardization", "SMR", "epidemiology", "teaching", "direct standardization", "indirect standardization"]
+}
